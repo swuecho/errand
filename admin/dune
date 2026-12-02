@@ -1,0 +1,35 @@
+(library
+ (name errand_admin)
+ (public_name errand-admin)
+ (libraries errand dream caqti caqti-lwt lwt yojson))
+
+; The page's files are built in, so it needs nothing on disk or from a CDN:
+; app.js and style.css are ours, vendor/ is Preact and htm as published.
+
+(rule
+ (targets assets.ml)
+ (deps
+  app.js
+  style.css
+  vendor/preact.js
+  vendor/preact-hooks.js
+  vendor/htm.js)
+ (action
+  (with-stdout-to
+   %{targets}
+   (progn
+    (echo "let app_js = {errand_asset|")
+    (cat app.js)
+    (echo "|errand_asset}\n")
+    (echo "let style_css = {errand_asset|")
+    (cat style.css)
+    (echo "|errand_asset}\n")
+    (echo "let preact_js = {errand_asset|")
+    (cat vendor/preact.js)
+    (echo "|errand_asset}\n")
+    (echo "let preact_hooks_js = {errand_asset|")
+    (cat vendor/preact-hooks.js)
+    (echo "|errand_asset}\n")
+    (echo "let htm_js = {errand_asset|")
+    (cat vendor/htm.js)
+    (echo "|errand_asset}\n")))))

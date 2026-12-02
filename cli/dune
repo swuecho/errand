@@ -1,0 +1,15 @@
+(library
+ (name errand_cli)
+ (public_name errand-cli)
+ (libraries
+  errand
+  cmdliner
+  caqti
+  caqti-lwt
+  caqti-lwt.unix
+  caqti-driver-postgresql
+  lwt
+  lwt.unix
+  unix
+  uri
+  yojson))

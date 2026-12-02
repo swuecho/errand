@@ -1,0 +1,18 @@
+(library
+ (name errand)
+ (public_name errand)
+ (libraries caqti caqti-lwt lwt lwt.unix logs unix postgresql cel yojson))
+
+; sql/errand.sql is the one copy of the schema: it is built in, for
+; Errand.schema and Errand.install.
+
+(rule
+ (targets schema_sql.ml)
+ (deps ../sql/errand.sql)
+ (action
+  (with-stdout-to
+   %{targets}
+   (progn
+    (echo "let sql = {errand_sql|")
+    (cat %{deps})
+    (echo "|errand_sql}\n")))))

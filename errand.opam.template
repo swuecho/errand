@@ -1,0 +1,5 @@
+# cel isn't in opam: it comes from github.com/swuecho/ocaml-cel, at this
+# commit. Move the commit on to take a newer cel.
+pin-depends: [
+  ["cel.dev" "git+https://github.com/swuecho/ocaml-cel.git#55c55fa5f80af66e0f1e60edbd7f807ca2a27f21"]
+]

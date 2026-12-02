@@ -1,0 +1,190 @@
+/* The jobs page. Built into the library (see dune) and inlined in the page. */
+
+:root {
+  --bg: #f7f7f5;
+  --card: #fff;
+  --fg: #1d1d1f;
+  --muted: #86868b;
+  --line: #ececea;
+  --hover: #fafaf8;
+  --accent: #3b6fd8;
+  --blue: #3b6fd8;
+  --amber: #c98a12;
+  --green: #2f9e5b;
+  --red: #d1453b;
+  --gray: #8e8e93;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .04), 0 1px 1px rgba(0, 0, 0, .02);
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+main { max-width: 1080px; margin: 0 auto; padding: 40px 16px 64px; }
+a { color: inherit; text-decoration: none; }
+
+/* Header */
+header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 28px; }
+header span { color: var(--muted); }
+h1 { font-size: 22px; font-weight: 600; letter-spacing: -.01em; margin: 0; }
+h2 {
+  font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em;
+  color: var(--muted); margin: 32px 0 10px;
+}
+
+/* Done message, after a cancel or retry */
+.flash {
+  display: flex; align-items: center; gap: 10px; margin-bottom: 24px; padding: 10px 14px;
+  background: var(--card); border: 1px solid var(--line); border-left: 3px solid var(--green);
+  border-radius: 10px; box-shadow: var(--shadow);
+}
+.flash::before { content: "✓"; color: var(--green); font-weight: 700; }
+
+/* A card for each state */
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.stat {
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  padding: 14px 16px; box-shadow: var(--shadow); transition: border-color .15s;
+}
+.stat:hover { border-color: var(--muted); }
+.stat .label { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; }
+.stat .value { font-size: 26px; font-weight: 600; letter-spacing: -.02em; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+/* Tables */
+.card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: var(--shadow); overflow-x: auto;
+}
+table { border-collapse: collapse; width: 100%; }
+th, td { padding: 10px 16px; text-align: left; white-space: nowrap; }
+th { font-size: 12px; font-weight: 500; color: var(--muted); border-bottom: 1px solid var(--line); }
+tbody tr + tr td { border-top: 1px solid var(--line); }
+tbody tr:hover td { background: var(--hover); }
+.n { text-align: right; font-variant-numeric: tabular-nums; }
+td.zero { color: var(--line); }
+td.n a { font-weight: 500; }
+td.n a:hover { color: var(--accent); }
+.empty { padding: 40px 16px; text-align: center; color: var(--muted); }
+
+.mono { font-family: var(--mono); font-size: 12.5px; }
+.id { color: var(--muted); }
+.chip {
+  display: inline-block; padding: 1px 8px; border: 1px solid var(--line);
+  border-radius: 6px; font-size: 12px; color: var(--muted);
+}
+.attempts { color: var(--muted); }
+.attempts b { color: var(--fg); font-weight: 500; }
+td.error { color: var(--red); max-width: 340px; overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
+
+/* States: a coloured dot, and a badge in the list */
+.dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
+.badge {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px 2px 8px;
+  border-radius: 999px; font-size: 12px; font-weight: 500;
+  background: color-mix(in srgb, currentColor 11%, transparent);
+}
+.pending { color: #7a5af5; }
+.available { color: var(--blue); }
+.running { color: var(--amber); }
+.completed { color: var(--green); }
+.discarded { color: var(--red); }
+.cancelled { color: var(--gray); }
+.running .dot { animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .3; } }
+
+/* Filter tabs */
+.tabs {
+  display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; margin-bottom: 12px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+}
+.tabs a { padding: 5px 12px; border-radius: 7px; color: var(--muted); font-size: 13px; }
+.tabs a:hover { color: var(--fg); }
+.tabs a.on { background: var(--fg); color: var(--bg); }
+
+/* Cancel and Retry */
+form { display: inline; margin: 0; }
+button {
+  font: inherit; font-size: 12.5px; padding: 4px 12px; border-radius: 7px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--card); color: var(--fg); transition: all .15s;
+}
+button:hover { border-color: var(--muted); }
+button.retry { color: var(--accent); }
+button.retry:hover { border-color: var(--accent); }
+button.cancel:hover { color: var(--red); border-color: var(--red); }
+
+/* A job's own page */
+a.kind:hover, td.id a:hover { color: var(--accent); }
+.back { display: inline-block; color: var(--muted); font-size: 13px; margin-bottom: 14px; }
+.back:hover { color: var(--fg); }
+header .actions { margin-left: auto; }
+header h1 .id { color: var(--muted); font-weight: 500; }
+.details {
+  display: grid; grid-template-columns: max-content 1fr; gap: 10px 24px;
+  margin: 0; padding: 16px 20px;
+}
+.details dt { color: var(--muted); }
+.details dd { margin: 0; }
+.rel { color: var(--muted); margin-left: 8px; }
+.none { color: var(--line); }
+code, pre { font-family: var(--mono); font-size: 12.5px; }
+pre.args { margin: 0; padding: 14px 20px; white-space: pre-wrap; word-break: break-word; }
+ol.errors { list-style: none; margin: 0; padding: 0; }
+ol.errors li { display: flex; gap: 14px; padding: 10px 20px; }
+ol.errors li + li { border-top: 1px solid var(--line); }
+ol.errors .attempt { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 1.5em; text-align: right; }
+ol.errors pre { margin: 0; color: var(--red); white-space: pre-wrap; word-break: break-word; }
+
+/* Live updates, problems talking to the server, a button at work */
+header .live { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+header .live::before {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--green);
+  animation: pulse 2s ease-in-out infinite;
+}
+.flash.problem { border-left-color: var(--red); }
+.flash.problem::before { content: "!"; color: var(--red); }
+button:disabled { opacity: .5; cursor: default; }
+
+/* Jobs | Workflows */
+nav.top { display: flex; gap: 18px; margin-bottom: 22px; font-size: 13px; }
+nav.top a { color: var(--muted); padding-bottom: 4px; border-bottom: 2px solid transparent; }
+nav.top a:hover { color: var(--fg); }
+nav.top a.on { color: var(--fg); border-bottom-color: var(--fg); font-weight: 500; }
+
+/* Workflows */
+.sub { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+td.bar, th.bar { width: 34%; }
+.progress { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--line); gap: 1px; min-width: 120px; }
+.progress .seg { background: currentColor; }
+.wf-summary { display: flex; align-items: center; gap: 14px; color: var(--muted); font-size: 13px; }
+.wf-summary .progress { flex: 0 0 240px; }
+.wf-actions { display: flex; align-items: center; gap: 8px; }
+.wf-actions select { font: inherit; font-size: 12.5px; padding: 3px 6px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); }
+.wf-actions .check { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12.5px; }
+
+.graph { display: flex; gap: 14px; overflow-x: auto; padding-bottom: 8px; align-items: flex-start; }
+.graph .col { display: flex; flex-direction: column; gap: 10px; min-width: 210px; flex: 0 0 210px; }
+.col-head { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+a.task {
+  display: block; background: var(--card); border: 1px solid var(--line); border-left: 3px solid currentColor;
+  border-radius: 10px; padding: 10px 12px; box-shadow: var(--shadow); transition: border-color .15s;
+}
+a.task:hover { border-color: var(--muted); border-left-color: currentColor; }
+.task-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; }
+.task-name { color: var(--fg); font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.task-kind { color: var(--muted); margin-top: 2px; }
+.task-line { color: var(--muted); font-size: 12px; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-line.error { color: var(--red); }
+a.task .badge { flex: none; }
+
+/* A job's tags, beside its queue. */
+.chip.tag { opacity: 0.8; font-style: italic; }
+
+/* When an error was recorded, above it. */
+ol.errors .when { color: var(--muted); font-size: 12px; margin-bottom: 2px; }

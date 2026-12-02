@@ -1,0 +1,15 @@
+; A worker and something that gives it work, in one program.
+;   DATABASE_URL=postgresql://... dune exec ./example/main.exe
+
+(executable
+ (name main)
+ (libraries
+  errand
+  caqti
+  caqti-lwt
+  caqti-lwt.unix
+  caqti-driver-postgresql
+  logs
+  lwt
+  lwt.unix
+  uri))

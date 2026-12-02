@@ -1,0 +1,18 @@
+(test
+ (name test_errand)
+ (package errand)
+ (locks /errand-pg)
+ (deps
+  (env_var ERRAND_TEST_PG_URL))
+ (libraries
+  errand
+  alcotest
+  caqti
+  caqti-lwt
+  caqti-lwt.unix
+  caqti-driver-postgresql
+  lwt
+  lwt.unix
+  unix
+  uri
+  yojson))

@@ -1,0 +1,14 @@
+; The page on its own, for a database you point it at.
+;   DATABASE_URL=postgresql://... dune exec errand-admin
+
+(executable
+ (name main)
+ (public_name errand-admin)
+ (package errand-admin)
+ (libraries
+  errand
+  errand_admin
+  dream
+  caqti-lwt.unix
+  caqti-driver-postgresql
+  uri))
