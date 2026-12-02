@@ -578,6 +578,33 @@ let test_shutdown db =
   Alcotest.(check (pair string int))
     "put back, the attempt not counted" ("available", 0) (j.state, j.attempt)
 
+(* A job running longer than a lease while the worker is shutting down keeps
+   its lease and is not rescued by another worker. *)
+let test_shutdown_keeps_lease db =
+  let started = ref false in
+  let runs = ref 0 in
+  let slow =
+    number_job "slow" (fun _ _ ->
+        incr runs;
+        started := true;
+        Lwt_unix.sleep 0.6 >|= fun () -> Ok ())
+  in
+  enqueue db slow 1 >>= fun id ->
+  let w1 =
+    Errand.Worker.create ~poll:0.05 ~lease:0.3 ~shutdown_timeout:2. db
+      [ slow.handler ]
+  in
+  let w2 = Errand.Worker.create ~poll:0.05 ~lease:0.3 db [ slow.handler ] in
+  let r1 = Errand.Worker.run w1 in
+  wait_until "the job to start" (fun () -> Lwt.return !started) >>= fun () ->
+  let r2 = Errand.Worker.run w2 in
+  Errand.Worker.stop w1 >>= fun () ->
+  r1 >>= fun () ->
+  Errand.Worker.stop w2 >>= fun () ->
+  r2 >>= fun () ->
+  Alcotest.(check int) "ran once, not rescued during shutdown" 1 !runs;
+  check_state db (Option.get id) "completed" "completed cleanly"
+
 (* ---------- schedules ---------- *)
 
 let test_schedule db =
@@ -1473,6 +1500,9 @@ let test_cron () =
   is true "*/15 * * * *";
   is false "*/7 * * * *";
   is true "0-45/15 14 * * *";
+  is true "5/1 * * * *";
+  is false "31/1 * * * *";
+  is true "30\t14\t*\t*\t*";
   is true "0,30 * * * *";
   is true "30 14 18 11 *";
   is false "30 14 19 11 *";
@@ -1521,7 +1551,20 @@ let test_definitions () =
   Alcotest.check_raises "a queue that runs nothing"
     (Invalid_argument "Errand.Worker.create: queue default runs no jobs")
     (fun () ->
-      ignore (Errand.Worker.create ~queues:[ ("default", 0) ] db [ a.handler ]))
+      ignore (Errand.Worker.create ~queues:[ ("default", 0) ] db [ a.handler ]));
+  Alcotest.check_raises "non-positive poll"
+    (Invalid_argument "Errand.Worker.create: poll is not > 0") (fun () ->
+      ignore (Errand.Worker.create ~poll:0. db [ a.handler ]));
+  Alcotest.check_raises "non-positive lease"
+    (Invalid_argument "Errand.Worker.create: lease is not > 0") (fun () ->
+      ignore (Errand.Worker.create ~lease:(-1.) db [ a.handler ]));
+  Alcotest.check_raises "negative shutdown_timeout"
+    (Invalid_argument "Errand.Worker.create: shutdown_timeout is negative")
+    (fun () ->
+      ignore (Errand.Worker.create ~shutdown_timeout:(-1.) db [ a.handler ]));
+  Alcotest.check_raises "negative retention"
+    (Invalid_argument "Errand.Worker.create: retention is negative") (fun () ->
+      ignore (Errand.Worker.create ~retention:(-1.) db [ a.handler ]))
 
 (* ---------- listening ---------- *)
 
@@ -2148,6 +2191,7 @@ let () =
               t "a lease that is lost" test_lease_lost;
               t "a worker's schedule" test_worker_schedule;
               t "shutdown" test_shutdown;
+              t "shutdown keeps lease" test_shutdown_keeps_lease;
               t "schedules" test_schedule;
               t "admin" test_admin;
               t "jobs that lead to other jobs" test_chain;

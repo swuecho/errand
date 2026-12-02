@@ -76,11 +76,13 @@ type 'a run =
 
 type handler = Handler : 'a kind * 'a run -> handler
 
+let rng = lazy (Random.State.make_self_init ())
+
 (* attempt^4 seconds, plus up to 30 seconds per attempt at random so that
    jobs which failed together don't all come back together. *)
 let default_backoff attempt =
   let n = float_of_int attempt in
-  (n ** 4.) +. 15. +. Random.float (30. *. n)
+  (n ** 4.) +. 15. +. Random.State.float (Lazy.force rng) (30. *. n)
 
 let kind ?(queue = "default") ?(max_attempts = 20) ?timeout
     ?(backoff = default_backoff) ?(tags = []) ?unique ~encode ~decode name =
@@ -249,15 +251,16 @@ module Q = struct
         WHERE j.workflow_id IS NULL AND j.state IN ('completed', 'cancelled', \
         'discarded') AND " ^ past_retention ^ " LIMIT 5000) RETURNING id")
 
-  (* Workflows whose every task is past its state's retention. *)
+  (* Workflows whose every task is past its state's retention, a batch at a
+     time. *)
   let prune_workflows =
     (t3 float float (option float) ->* string)
       ("WITH done AS (SELECT j.workflow_id AS id FROM errand_jobs j WHERE \
         j.workflow_id IS NOT NULL GROUP BY j.workflow_id HAVING bool_and("
      ^ past_retention
-     ^ ")), tasks AS (DELETE FROM errand_jobs WHERE workflow_id IN (SELECT id \
-        FROM done)) DELETE FROM errand_workflows WHERE id IN (SELECT id FROM \
-        done) RETURNING id")
+     ^ ") LIMIT 500), tasks AS (DELETE FROM errand_jobs WHERE workflow_id IN \
+        (SELECT id FROM done)) DELETE FROM errand_workflows WHERE id IN \
+        (SELECT id FROM done) RETURNING id")
 
   (* Takes or keeps the leadership: a row comes back to the worker that
      holds it now. *)
@@ -543,7 +546,6 @@ module Workflow = struct
   type task = { owner : int; task : string }
 
   let stamps = ref 0
-  let rng = lazy (Random.State.make_self_init ())
 
   let random_id () =
     let r = Lazy.force rng in
@@ -1130,59 +1132,66 @@ let check_condition db (t : taken) source =
    runs out. *)
 let run_one ?(middleware = []) ?(cancelled = fun _ -> false)
     ?(on_event = ignore) db ~worker registry (t : taken) =
-  let started = Unix.gettimeofday () in
-  (match Hashtbl.find_opt registry t.kind with
-    | Some handler -> (
-        (match t.condition with
-          | None -> Lwt.return `Run
-          | Some source -> check_condition db t source)
-        >>= function
-        | `Run -> attempt_job db ~worker ~middleware handler t
-        | #outcome as o -> Lwt.return o)
-    | None ->
-        (* Another deployment's, perhaps: it waits, as a failed job does, for
-         a worker that has it; and if none ever does, it ends up discarded,
-         where it is seen, rather than waiting for ever. *)
-        Lwt.return (`Retry "no worker here handles this kind of job"))
-  >>= fun outcome ->
-  (* A job stopped because its cancelling was asked for is recorded, as a
-     failure the database turns into cancelled; any other job stopped here is
-     left for another worker. *)
-  let outcome =
-    match outcome with
-    | `Dropped when cancelled t.id -> `Retry "cancelled while running"
-    | o -> o
-  in
-  let ms = (Unix.gettimeofday () -. started) *. 1000. in
-  (match outcome with
-  | `Done | `Recorded ->
-      Log.debug (fun m -> m "%s #%d: done in %.0fms" t.kind t.id ms)
-  | `Retry e ->
-      Log.warn (fun m ->
-          m "%s #%d: attempt %d of %d failed after %.0fms: %s" t.kind t.id
-            t.attempt t.max_attempts ms e)
-  | `Discard e -> Log.warn (fun m -> m "%s #%d: discarded: %s" t.kind t.id e)
-  | `Snooze s -> Log.debug (fun m -> m "%s #%d: again in %gs" t.kind t.id s)
-  | `Skip e -> Log.debug (fun m -> m "%s #%d: %s" t.kind t.id e)
-  | `Lost ->
-      Log.warn (fun m ->
-          m "%s #%d: another worker had taken it: what it did was rolled back"
-            t.kind t.id)
-  | `Dropped -> Log.debug (fun m -> m "%s #%d: cancelled" t.kind t.id));
-  settle db ~worker registry t outcome >|= fun result ->
-  Hashtbl.remove outputs t.id;
-  match result with
-  | Ok None -> ()
-  | Ok (Some outcome) -> (
-      try on_event { job = ctx_of t; outcome; duration = ms /. 1000. }
-      with e ->
-        Log.warn (fun m ->
-            m "%s #%d: a subscriber failed: %s" t.kind t.id
-              (Printexc.to_string e)))
-  | Error e ->
-      Log.warn (fun m ->
-          m "%s #%d: what became of it couldn't be recorded: %s" t.kind t.id
-            (Caqti_error.show e))
+  Lwt.finalize
+    (fun () ->
+      let started = Unix.gettimeofday () in
+      (match Hashtbl.find_opt registry t.kind with
+        | Some handler -> (
+            (match t.condition with
+              | None -> Lwt.return `Run
+              | Some source -> check_condition db t source)
+            >>= function
+            | `Run -> attempt_job db ~worker ~middleware handler t
+            | #outcome as o -> Lwt.return o)
+        | None ->
+            (* Another deployment's, perhaps: it waits, as a failed job does, for
+             a worker that has it; and if none ever does, it ends up discarded,
+             where it is seen, rather than waiting for ever. *)
+            Lwt.return (`Retry "no worker here handles this kind of job"))
+      >>= fun outcome ->
+      (* A job stopped because its cancelling was asked for is recorded, as a
+         failure the database turns into cancelled; any other job stopped here is
+         left for another worker. *)
+      let outcome =
+        match outcome with
+        | `Dropped when cancelled t.id -> `Retry "cancelled while running"
+        | o -> o
+      in
+      let ms = (Unix.gettimeofday () -. started) *. 1000. in
+      (match outcome with
+      | `Done | `Recorded ->
+          Log.debug (fun m -> m "%s #%d: done in %.0fms" t.kind t.id ms)
+      | `Retry e ->
+          Log.warn (fun m ->
+              m "%s #%d: attempt %d of %d failed after %.0fms: %s" t.kind t.id
+                t.attempt t.max_attempts ms e)
+      | `Discard e ->
+          Log.warn (fun m -> m "%s #%d: discarded: %s" t.kind t.id e)
+      | `Snooze s -> Log.debug (fun m -> m "%s #%d: again in %gs" t.kind t.id s)
+      | `Skip e -> Log.debug (fun m -> m "%s #%d: %s" t.kind t.id e)
+      | `Lost ->
+          Log.warn (fun m ->
+              m
+                "%s #%d: another worker had taken it: what it did was rolled \
+                 back"
+                t.kind t.id)
+      | `Dropped -> Log.debug (fun m -> m "%s #%d: cancelled" t.kind t.id));
+      settle db ~worker registry t outcome >|= fun result ->
+      match result with
+      | Ok None -> ()
+      | Ok (Some outcome) -> (
+          try on_event { job = ctx_of t; outcome; duration = ms /. 1000. }
+          with e ->
+            Log.warn (fun m ->
+                m "%s #%d: a subscriber failed: %s" t.kind t.id
+                  (Printexc.to_string e)))
+      | Error e ->
+          Log.warn (fun m ->
+              m "%s #%d: what became of it couldn't be recorded: %s" t.kind t.id
+                (Caqti_error.show e)))
+    (fun () ->
+      Hashtbl.remove outputs t.id;
+      Lwt.return_unit)
 
 let registry_of handlers =
   let registry = Hashtbl.create 16 in
@@ -1230,9 +1239,9 @@ let claim db ~worker ~lease queue limit =
 
 (* A name for whoever holds a job. *)
 let new_worker_id () =
-  Random.self_init ();
-  Printf.sprintf "%d-%08x%08x" (Unix.getpid ()) (Random.bits ())
-    (Random.bits ())
+  let r = Lazy.force rng in
+  Printf.sprintf "%d-%08x%08x" (Unix.getpid ()) (Random.State.bits r)
+    (Random.State.bits r)
 
 (* ---------- schedules ---------- *)
 
@@ -1294,21 +1303,19 @@ module Listener = struct
 
   let channels = [ "errand_jobs"; "errand_cancel" ]
 
-  (* The socket of [c], ready to read, or [timeout] seconds passed: false. *)
-  let readable ?timeout (c : Postgresql.connection) =
-    let fd =
-      Lwt_unix.of_unix_file_descr ~blocking:false ~set_flags:false
-        c#socket_descr
-    in
+  let wrap_fd (c : Postgresql.connection) =
+    Lwt_unix.of_unix_file_descr ~blocking:false ~set_flags:false c#socket_descr
+
+  (* [fd] ready to read, or [timeout] seconds passed: false. *)
+  let readable_fd ?timeout fd =
     let ready = Lwt_unix.wait_read fd >|= fun () -> true in
     match timeout with
     | None -> ready
     | Some s -> Lwt.pick [ ready; (Lwt_unix.sleep s >|= fun () -> false) ]
 
-  let writable (c : Postgresql.connection) =
-    Lwt_unix.wait_write
-      (Lwt_unix.of_unix_file_descr ~blocking:false ~set_flags:false
-         c#socket_descr)
+  let readable ?timeout c = readable_fd ?timeout (wrap_fd c)
+  let writable_fd fd = Lwt_unix.wait_write fd
+  let writable c = writable_fd (wrap_fd c)
 
   let connect conninfo =
     let c = new Postgresql.connection ~conninfo ~startonly:true () in
@@ -1336,12 +1343,12 @@ module Listener = struct
 
   (* Sends [sql] and reads its results, handing on the notifications that
      come in meanwhile; [Gone] if there is no answer within [timeout]. *)
-  let query ~timeout (c : Postgresql.connection) on_notify sql =
+  let query ~timeout (c : Postgresql.connection) fd on_notify sql =
     c#send_query sql;
     let deadline = Unix.gettimeofday () +. timeout in
     let rec flush () =
       if c#flush = Postgresql.Successful then Lwt.return_unit
-      else writable c >>= flush
+      else writable_fd fd >>= flush
     in
     let rec results () =
       c#consume_input;
@@ -1349,7 +1356,7 @@ module Listener = struct
       if c#is_busy then
         let left = deadline -. Unix.gettimeofday () in
         if left <= 0. then Lwt.fail (Gone "no answer from the database")
-        else readable ~timeout:left c >>= fun _ -> results ()
+        else readable_fd ~timeout:left fd >>= fun _ -> results ()
       else
         let rec drain () =
           match c#get_result with
@@ -1371,7 +1378,8 @@ module Listener = struct
       Lwt.finalize
         (fun () ->
           c#set_nonblocking true;
-          query ~timeout:check c on_notify
+          let fd = wrap_fd c in
+          query ~timeout:check c fd on_notify
             ("SET application_name = 'errand listener'; "
             ^ String.concat "; " (List.map (fun ch -> "LISTEN " ^ ch) channels)
             )
@@ -1380,14 +1388,14 @@ module Listener = struct
           Log.debug (fun m -> m "listening on %s" (String.concat ", " channels));
           wake_all ();
           let rec hear () =
-            readable ~timeout:check c >>= fun ready ->
+            readable_fd ~timeout:check fd >>= fun ready ->
             if ready then (
               c#consume_input;
               take_notifications c on_notify;
               if c#status = Postgresql.Bad then
                 Lwt.fail (Gone "the connection was closed")
               else hear ())
-            else query ~timeout:check c on_notify "SELECT 1" >>= hear
+            else query ~timeout:check c fd on_notify "SELECT 1" >>= hear
           in
           hear ())
         (fun () ->
@@ -1432,7 +1440,7 @@ module Worker = struct
     cancelling : (int, unit) Hashtbl.t; (* running jobs asked to stop *)
     mutable leader : bool;
     woken : (string, bool ref) Hashtbl.t; (* by queue: a job was announced *)
-    wake : unit Lwt_condition.t;
+    wake : (string, unit Lwt_condition.t) Hashtbl.t; (* by queue *)
     lease : float;
     shutdown_timeout : float;
     retention : float;
@@ -1445,7 +1453,7 @@ module Worker = struct
     stopper : unit Lwt.u;
     running : (int, unit Lwt.t) Hashtbl.t; (* by job id *)
     counts : (string, int ref) Hashtbl.t; (* running, by queue *)
-    slot_freed : unit Lwt_condition.t;
+    slot_freed : (string, unit Lwt_condition.t) Hashtbl.t; (* by queue *)
     mutable loops : unit Lwt.t;
     finished : unit Lwt.t; (* resolved when [stop] is through *)
     finisher : unit Lwt.u;
@@ -1454,6 +1462,13 @@ module Worker = struct
   let create ?queues ?(periodic = []) ?(poll = 1.) ?listen ?(middleware = [])
       ?(lease = 60.) ?(shutdown_timeout = 30.) ?(retention = 7. *. 86400.)
       ?cancelled_retention ?discarded_retention db jobs =
+    if not (poll > 0.) then invalid_arg "Errand.Worker.create: poll is not > 0";
+    if not (lease > 0.) then
+      invalid_arg "Errand.Worker.create: lease is not > 0";
+    if not (shutdown_timeout >= 0.) then
+      invalid_arg "Errand.Worker.create: shutdown_timeout is negative";
+    if not (retention >= 0.) then
+      invalid_arg "Errand.Worker.create: retention is negative";
     let queues =
       match queues with
       | Some qs -> qs
@@ -1467,7 +1482,16 @@ module Worker = struct
     let stop_now, stopper = Lwt.wait () in
     let finished, finisher = Lwt.wait () in
     let counts = Hashtbl.create 8 in
-    List.iter (fun (q, _) -> Hashtbl.replace counts q (ref 0)) queues;
+    let woken = Hashtbl.create 8 in
+    let wake = Hashtbl.create 8 in
+    let slot_freed = Hashtbl.create 8 in
+    List.iter
+      (fun (q, _) ->
+        Hashtbl.replace counts q (ref 0);
+        Hashtbl.replace woken q (ref false);
+        Hashtbl.replace wake q (Lwt_condition.create ());
+        Hashtbl.replace slot_freed q (Lwt_condition.create ()))
+      queues;
     {
       db;
       id = new_worker_id ();
@@ -1481,11 +1505,8 @@ module Worker = struct
       next_subscriber = 0;
       cancelling = Hashtbl.create 8;
       leader = false;
-      woken =
-        (let h = Hashtbl.create 8 in
-         List.iter (fun (q, _) -> Hashtbl.replace h q (ref false)) queues;
-         h);
-      wake = Lwt_condition.create ();
+      woken;
+      wake;
       lease;
       shutdown_timeout;
       retention;
@@ -1498,19 +1519,22 @@ module Worker = struct
       stopper;
       running = Hashtbl.create 32;
       counts;
-      slot_freed = Lwt_condition.create ();
+      slot_freed;
       loops = Lwt.return_unit;
       finished;
       finisher;
     }
 
-  (* Waits so long, or until the worker is told to stop. [Lwt.choose], not
-     [pick]: the promises it doesn't take must stay as they are. *)
-  let pause t seconds = Lwt.choose [ Lwt_unix.sleep seconds; t.stop_now ]
+  (* Waits so long, or until the worker is told to stop. [Lwt.pick] cancels the
+     sleep timer when [stop_now] wins; [Lwt.protected] keeps [stop_now] intact. *)
+  let pause t seconds =
+    Lwt.pick [ Lwt_unix.sleep seconds; Lwt.protected t.stop_now ]
+
   let warn_db what e = Log.warn (fun m -> m "%s: %s" what (Caqti_error.show e))
 
   let start t (taken : taken) =
     let count = Hashtbl.find t.counts taken.queue in
+    let slot = Hashtbl.find t.slot_freed taken.queue in
     incr count;
     let p =
       (* Not started before it is in [running]. *)
@@ -1524,7 +1548,7 @@ module Worker = struct
           decr count;
           Hashtbl.remove t.running taken.id;
           Hashtbl.remove t.cancelling taken.id;
-          Lwt_condition.broadcast t.slot_freed ();
+          Lwt_condition.broadcast slot ();
           Lwt.return_unit)
     in
     Hashtbl.replace t.running taken.id p;
@@ -1537,7 +1561,7 @@ module Worker = struct
     match Hashtbl.find_opt t.woken queue with
     | Some flag ->
         flag := true;
-        Lwt_condition.broadcast t.wake ()
+        Lwt_condition.broadcast (Hashtbl.find t.wake queue) ()
     | None -> ()
 
   let wake_all t = List.iter (fun (q, _) -> wake t q) t.queues
@@ -1545,7 +1569,8 @@ module Worker = struct
   (* Until [queue] is woken. *)
   let rec woken t queue =
     if !(Hashtbl.find t.woken queue) then Lwt.return_unit
-    else Lwt_condition.wait t.wake >>= fun () -> woken t queue
+    else
+      Lwt_condition.wait (Hashtbl.find t.wake queue) >>= fun () -> woken t queue
 
   (* One queue: take as many jobs as there is room for, then wait for the
      poll interval, or less if a job finishes or one is announced. *)
@@ -1565,14 +1590,21 @@ module Worker = struct
              warn_db ("queue " ^ queue ^ ": couldn't take jobs") e;
              0))
       >>= fun took ->
+      let slot = Hashtbl.find t.slot_freed queue in
       (* A full batch may have left more behind: look again once there is
          room. Otherwise the queue was emptied, and is looked at next poll,
-         or when a job is announced. *)
+         or when a job is announced. [Lwt.pick] cancels the losing timers and
+         condition waiters so they don't accumulate. *)
       (if took > 0 && took = free then
-         Lwt.choose [ Lwt_condition.wait t.slot_freed; t.stop_now ]
+         Lwt.pick [ Lwt_condition.wait slot; Lwt.protected t.stop_now ]
        else
-         Lwt.choose
-           [ pause t t.poll; Lwt_condition.wait t.slot_freed; woken t queue ])
+         Lwt.pick
+           [
+             Lwt_unix.sleep t.poll;
+             Lwt_condition.wait slot;
+             woken t queue;
+             Lwt.protected t.stop_now;
+           ])
       >>= fun () -> queue_loop t (queue, limit)
 
   (* Everything that isn't running jobs: keeping this worker's leases,
@@ -1703,11 +1735,17 @@ module Worker = struct
           | Ok _ -> Lwt.return_ok ()
           | Error e -> Lwt.return_error e
         in
+        let rec workflow_batches () =
+          t.db.use (fun (module C : CONN) ->
+              C.collect_list Q.prune_workflows ages)
+          >>= function
+          | Ok ids when List.length ids >= 500 -> workflow_batches ()
+          | Ok _ -> Lwt.return_ok ()
+          | Error e -> Lwt.return_error e
+        in
         ( batches () >>= function
           | Error e -> Lwt.return_error e
-          | Ok () ->
-              t.db.use (fun (module C : CONN) ->
-                  C.collect_list Q.prune_workflows ages) )
+          | Ok () -> workflow_batches () )
         >|= function
         | Ok _ -> ()
         | Error e -> warn_db "old jobs couldn't be deleted" e)
@@ -1750,19 +1788,29 @@ module Worker = struct
     else (
       t.stopping <- true;
       Lwt.wakeup_later t.stopper ();
-      Lwt_condition.broadcast t.slot_freed ();
-      Lwt_condition.broadcast t.wake ();
+      Hashtbl.iter (fun _ c -> Lwt_condition.broadcast c ()) t.slot_freed;
+      Hashtbl.iter (fun _ c -> Lwt_condition.broadcast c ()) t.wake;
       t.loops >>= fun () ->
       let running () = Hashtbl.fold (fun _ p acc -> p :: acc) t.running [] in
+      (* Keep extending leases of in-flight jobs while waiting for them to
+         finish, so another worker doesn't rescue them during shutdown. *)
+      let beat = Float.min (t.lease /. 3.) 10. in
+      let rec keep_alive () =
+        if Hashtbl.length t.running = 0 then Lwt.return_unit
+        else
+          Lwt_unix.sleep beat >>= fun () ->
+          if Hashtbl.length t.running = 0 then Lwt.return_unit
+          else keep_leases t (Unix.gettimeofday ()) >>= keep_alive
+      in
+      let hb = keep_alive () in
       let all_done =
         Lwt.catch (fun () -> Lwt.join (running ())) (fun _ -> Lwt.return_unit)
       in
-      Lwt.choose
-        [
-          (all_done >|= fun () -> true);
-          (Lwt_unix.sleep t.shutdown_timeout >|= fun () -> false);
-        ]
+      let timer = Lwt_unix.sleep t.shutdown_timeout in
+      Lwt.choose [ (all_done >|= fun () -> true); (timer >|= fun () -> false) ]
       >>= fun in_time ->
+      Lwt.cancel timer;
+      Lwt.cancel hb;
       (if in_time then Lwt.return_unit
        else (
          Log.warn (fun m ->

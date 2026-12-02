@@ -23,13 +23,13 @@ let field ~name ~lo ~hi text =
   in
   let ( let* ) = Result.bind in
   let part p =
-    let range, step =
+    let range, step_opt =
       match String.split_on_char '/' p with
       | [ r; s ] -> (r, Some s)
       | _ -> (p, None)
     in
     let* step =
-      match step with
+      match step_opt with
       | None -> Ok 1
       | Some s -> (
           match int_of_string_opt s with
@@ -41,8 +41,8 @@ let field ~name ~lo ~hi text =
       | [ "*" ] -> Ok (lo, hi)
       | [ a ] ->
           let* a = number a in
-          (* 5/15 is from 5 on, every 15. *)
-          Ok (a, if step > 1 then hi else a)
+          (* 5/15 is from 5 on, every 15; 5/1 is from 5 on, every 1. *)
+          Ok (a, if Option.is_some step_opt then hi else a)
       | [ a; b ] ->
           let* a = number a in
           let* b = number b in
@@ -68,9 +68,13 @@ let field ~name ~lo ~hi text =
 
 let parse text =
   let ( let* ) = Result.bind in
-  match
-    List.filter (( <> ) "") (String.split_on_char ' ' (String.trim text))
-  with
+  let fields =
+    String.trim text
+    |> String.map (function '\t' -> ' ' | c -> c)
+    |> String.split_on_char ' '
+    |> List.filter (( <> ) "")
+  in
+  match fields with
   | [ mi; ho; da; mo; we ] ->
       let* minute = field ~name:"minute" ~lo:0 ~hi:59 mi in
       let* hour = field ~name:"hour" ~lo:0 ~hi:23 ho in

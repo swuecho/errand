@@ -8,10 +8,11 @@ it was committed. Any number of worker processes take jobs from the table and
 run them, with retries, schedules and recovery from a worker that died.
 
 It needs PostgreSQL, [Caqti](https://github.com/paurkedal/ocaml-caqti) and
-[Lwt](https://github.com/ocsigen/lwt), and nothing else: no broker, no JSON
-library, no ppx. (It also uses
-[postgresql-ocaml](https://github.com/mmottl/postgresql-ocaml), which
-Caqti's PostgreSQL driver is built on, to listen for new jobs.)
+[Lwt](https://github.com/ocsigen/lwt) — no separate broker or ppx. (It also uses
+[postgresql-ocaml](https://github.com/mmottl/postgresql-ocaml) to listen for new
+jobs, [yojson](https://github.com/ocaml-community/yojson) for metadata and
+errors, and [ocaml-cel](https://github.com/swuecho/ocaml-cel) for workflow
+conditions.)
 
 ```ocaml
 (* What the job is: a name and how its argument is stored. *)

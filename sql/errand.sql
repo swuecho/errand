@@ -57,6 +57,23 @@ CREATE INDEX IF NOT EXISTS errand_jobs_leases
   ON errand_jobs (locked_until)
   WHERE state = 'running';
 
+-- A worker's running jobs, for heartbeats and graceful release.
+CREATE INDEX IF NOT EXISTS errand_jobs_locked_by
+  ON errand_jobs (locked_by)
+  WHERE state = 'running';
+
+-- Finished jobs by completion time, for pruning old rows.
+CREATE INDEX IF NOT EXISTS errand_jobs_finished
+  ON errand_jobs (finished_at)
+  WHERE state IN ('completed', 'cancelled', 'discarded');
+
+-- Queue and state summaries, and filtered admin listings.
+CREATE INDEX IF NOT EXISTS errand_jobs_queue_state
+  ON errand_jobs (queue, state);
+
+CREATE INDEX IF NOT EXISTS errand_jobs_state_id
+  ON errand_jobs (state, id DESC);
+
 -- The last time each recurring job was enqueued, so that several processes
 -- enqueue it once.
 CREATE TABLE IF NOT EXISTS errand_periodic (
@@ -84,17 +101,29 @@ ALTER TABLE errand_jobs ADD COLUMN IF NOT EXISTS ignore_deps TEXT[] NOT NULL DEF
 ALTER TABLE errand_jobs ADD COLUMN IF NOT EXISTS blocked_by TEXT;
 ALTER TABLE errand_jobs ADD COLUMN IF NOT EXISTS output TEXT;
 ALTER TABLE errand_jobs ADD COLUMN IF NOT EXISTS condition TEXT;
-ALTER TABLE errand_jobs DROP CONSTRAINT IF EXISTS errand_jobs_state_check;
-ALTER TABLE errand_jobs ADD CONSTRAINT errand_jobs_state_check
-  CHECK (state IN ('pending', 'available', 'running', 'completed', 'discarded', 'cancelled'));
-INSERT INTO errand_workflows (id)
-  SELECT DISTINCT workflow_id FROM errand_jobs WHERE workflow_id IS NOT NULL
-  ON CONFLICT DO NOTHING;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'errand_jobs_state_check'
+      AND conrelid = 'errand_jobs'::regclass
+      AND pg_get_constraintdef(oid) LIKE '%pending%'
+  ) THEN
+    ALTER TABLE errand_jobs DROP CONSTRAINT IF EXISTS errand_jobs_state_check;
+    ALTER TABLE errand_jobs ADD CONSTRAINT errand_jobs_state_check
+      CHECK (state IN ('pending', 'available', 'running', 'completed', 'discarded', 'cancelled'));
+  END IF;
+END
+$$;
 
 -- Each task once in its workflow, and how a task's dependents are found.
 CREATE UNIQUE INDEX IF NOT EXISTS errand_jobs_workflow
   ON errand_jobs (workflow_id, task)
   WHERE workflow_id IS NOT NULL;
+
+INSERT INTO errand_workflows (id)
+  SELECT DISTINCT workflow_id FROM errand_jobs WHERE workflow_id IS NOT NULL
+  ON CONFLICT DO NOTHING;
 
 -- The tasks of one workflow take turns in the functions below, by this lock.
 -- Without it, the last two tasks another waits for, completing at once in two
@@ -139,12 +168,17 @@ LANGUAGE plpgsql AS $$
 BEGIN
   UPDATE errand_jobs j
   SET state = 'cancelled', finished_at = now(),
-      blocked_by = (errand_failed_dep(j.workflow_id, j.deps, j.ignore_deps)).task,
-      last_error = (SELECT format('%s was %s', f.task, f.state)
-                    FROM errand_failed_dep(j.workflow_id, j.deps, j.ignore_deps) f)
-  WHERE j.workflow_id = p_wf AND j.state = 'pending'
-    AND (p_changed IS NULL OR p_changed = ANY (j.deps))
-    AND (errand_failed_dep(j.workflow_id, j.deps, j.ignore_deps)).task IS NOT NULL;
+      blocked_by = f.task,
+      last_error = format('%s was %s', f.task, f.state)
+  FROM (
+    SELECT j2.id, d.task, d.state
+    FROM errand_jobs j2,
+         LATERAL errand_failed_dep(j2.workflow_id, j2.deps, j2.ignore_deps) d
+    WHERE j2.workflow_id = p_wf AND j2.state = 'pending'
+      AND (p_changed IS NULL OR p_changed = ANY (j2.deps))
+      AND d.task IS NOT NULL
+  ) f
+  WHERE j.id = f.id;
   UPDATE errand_jobs j SET state = 'available', run_at = greatest(j.run_at, now())
   WHERE j.workflow_id = p_wf AND j.state = 'pending'
     AND (p_changed IS NULL OR p_changed = ANY (j.deps))
@@ -180,19 +214,34 @@ BEGIN
 END
 $$;
 
-DROP TRIGGER IF EXISTS errand_workflow ON errand_jobs;
-CREATE TRIGGER errand_workflow
-  AFTER UPDATE OF state ON errand_jobs
-  FOR EACH ROW
-  WHEN (NEW.workflow_id IS NOT NULL AND OLD.state IS DISTINCT FROM NEW.state)
-  EXECUTE FUNCTION errand_workflow_step();
-
-DROP TRIGGER IF EXISTS errand_workflow_delete ON errand_jobs;
-CREATE TRIGGER errand_workflow_delete
-  AFTER DELETE ON errand_jobs
-  FOR EACH ROW
-  WHEN (OLD.workflow_id IS NOT NULL)
-  EXECUTE FUNCTION errand_workflow_step();
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'errand_workflow'
+      AND tgrelid = 'errand_jobs'::regclass
+      AND NOT tgisinternal
+  ) THEN
+    CREATE TRIGGER errand_workflow
+      AFTER UPDATE OF state ON errand_jobs
+      FOR EACH ROW
+      WHEN (NEW.workflow_id IS NOT NULL AND OLD.state IS DISTINCT FROM NEW.state)
+      EXECUTE FUNCTION errand_workflow_step();
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'errand_workflow_delete'
+      AND tgrelid = 'errand_jobs'::regclass
+      AND NOT tgisinternal
+  ) THEN
+    CREATE TRIGGER errand_workflow_delete
+      AFTER DELETE ON errand_jobs
+      FOR EACH ROW
+      WHEN (OLD.workflow_id IS NOT NULL)
+      EXECUTE FUNCTION errand_workflow_step();
+  END IF;
+END
+$$;
 
 -- Adds tasks to a workflow: a new one (p_is_new), or one in the table already.
 -- Each task's p_deps and p_ign are its names joined by chr(31). A task is due at
@@ -237,11 +286,16 @@ BEGIN
   -- What waits for a task that failed is cancelled, as if it had just failed.
   UPDATE errand_jobs j
   SET state = 'cancelled', finished_at = now(),
-      blocked_by = (errand_failed_dep(p_wf, j.deps, j.ignore_deps)).task,
-      last_error = (SELECT format('%s was %s', f.task, f.state)
-                    FROM errand_failed_dep(p_wf, j.deps, j.ignore_deps) f)
-  WHERE j.id = ANY (ids) AND j.state = 'pending'
-    AND (errand_failed_dep(p_wf, j.deps, j.ignore_deps)).task IS NOT NULL;
+      blocked_by = f.task,
+      last_error = format('%s was %s', f.task, f.state)
+  FROM (
+    SELECT j2.id, d.task, d.state
+    FROM errand_jobs j2,
+         LATERAL errand_failed_dep(p_wf, j2.deps, j2.ignore_deps) d
+    WHERE j2.id = ANY (ids) AND j2.state = 'pending'
+      AND d.task IS NOT NULL
+  ) f
+  WHERE j.id = f.id;
   RETURN QUERY SELECT unnest(ids);
 END
 $$;
@@ -316,20 +370,35 @@ END
 $$;
 
 -- Once per INSERT statement, so that enqueue_many is one notification.
-DROP TRIGGER IF EXISTS errand_notify_insert ON errand_jobs;
-CREATE TRIGGER errand_notify_insert
-  AFTER INSERT ON errand_jobs
-  REFERENCING NEW TABLE AS errand_new
-  FOR EACH STATEMENT
-  EXECUTE FUNCTION errand_notify_inserted();
-
-DROP TRIGGER IF EXISTS errand_notify_update ON errand_jobs;
-CREATE TRIGGER errand_notify_update
-  AFTER UPDATE OF state ON errand_jobs
-  FOR EACH ROW
-  WHEN (NEW.state = 'available' AND OLD.state <> 'available'
-        AND NEW.run_at <= now())
-  EXECUTE FUNCTION errand_notify_available();
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'errand_notify_insert'
+      AND tgrelid = 'errand_jobs'::regclass
+      AND NOT tgisinternal
+  ) THEN
+    CREATE TRIGGER errand_notify_insert
+      AFTER INSERT ON errand_jobs
+      REFERENCING NEW TABLE AS errand_new
+      FOR EACH STATEMENT
+      EXECUTE FUNCTION errand_notify_inserted();
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'errand_notify_update'
+      AND tgrelid = 'errand_jobs'::regclass
+      AND NOT tgisinternal
+  ) THEN
+    CREATE TRIGGER errand_notify_update
+      AFTER UPDATE OF state ON errand_jobs
+      FOR EACH ROW
+      WHEN (NEW.state = 'available' AND OLD.state <> 'available'
+            AND NEW.run_at <= now())
+      EXECUTE FUNCTION errand_notify_available();
+  END IF;
+END
+$$;
 
 -- ---------- tags, metadata, unique states, cancelling, errors ----------
 
@@ -372,9 +441,19 @@ $$;
 -- them, by a worker, onto a key that is taken. Only a retry of a finished job
 -- can, and that fails. Before unique_states, a key held while waiting or
 -- running.
-DROP INDEX IF EXISTS errand_jobs_unique;
-UPDATE errand_jobs SET unique_states = '{pending,available,running}'
-  WHERE unique_key IS NOT NULL AND unique_states IS NULL;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = current_schema() AND c.relname = 'errand_jobs_unique_key'
+  ) THEN
+    DROP INDEX IF EXISTS errand_jobs_unique;
+    UPDATE errand_jobs SET unique_states = '{pending,available,running}'
+      WHERE unique_key IS NOT NULL AND unique_states IS NULL;
+  END IF;
+END
+$$;
 CREATE UNIQUE INDEX IF NOT EXISTS errand_jobs_unique_key
   ON errand_jobs (unique_key)
   WHERE unique_key IS NOT NULL AND state = ANY (unique_states);
